@@ -5,10 +5,11 @@ import DOMPurify from 'dompurify';
 import { clearKeyLog, keyLog, trapBackKey } from './backkey';
 import { syncYanksToClipboard } from './clipboard';
 import { isAuthError } from './github';
+import { Drafts, type Draft } from './drafts';
 import { createState, editorExtensions } from './editor';
 import { isMemoPath, memoTitle, newMemoName, normalizeMemoName, toEditorText, toFileText } from './nb';
 import { markdownBlocks } from './preview';
-import type { MemoRepo } from './repo';
+import type { KeyValueStore, MemoRepo } from './repo';
 import { searchMemos, type SearchHit } from './search';
 
 interface Buffer {
@@ -19,6 +20,12 @@ interface Buffer {
   saved: string;
   /** Not in the repository yet (created with :new or :e). */
   isNew: boolean;
+  /**
+   * The memo changed remotely (or a restored draft no longer matches it)
+   * while this buffer had unsaved edits: auto-save leaves it alone until
+   * an explicit :w or :e!.
+   */
+  conflict?: boolean;
 }
 
 type SyncStatus = 'idle' | 'syncing' | 'saving' | 'error' | 'offline';
@@ -46,6 +53,12 @@ const LEADER_MAPS: Record<string, [string, string?]> = {
 const PREVIEW_DEBOUNCE_MS = 120;
 /** Preview scroll for j/k, in pixels. */
 const PREVIEW_LINE_PX = 42;
+
+/** Back up unsaved text to browser storage this long after the last edit. */
+const DRAFT_DEBOUNCE_MS = 500;
+/** Commit modified buffers to GitHub this often while auto-save is on. */
+const AUTOSAVE_INTERVAL_MS = 30_000;
+const AUTOSAVE_KEY = 'autosave';
 
 const REFRESH_ON_FOCUS_MS = 30_000;
 const REFRESH_INTERVAL_MS = 5 * 60_000;
@@ -124,13 +137,24 @@ export class App {
   /** Set when GitHub rejected the token; syncing pauses until reauthenticated(). */
   private authLost = false;
 
+  /** Local backups of unsaved buffers, restored on the next start. */
+  private drafts: Drafts;
+  /** Buffers edited since their last backup. */
+  private draftPending = new Set<string>();
+  private draftTimer?: ReturnType<typeof setTimeout>;
+  /** Periodically commit modified buffers (:ASToggle). */
+  private autoSave = true;
+  private autoSaving = false;
+
   constructor(
     private repo: MemoRepo,
+    private store: KeyValueStore,
     private onLogout: () => void,
     /** Called once when GitHub answers 401: the host shows the login form. */
     private onAuthError: () => void,
   ) {
     app = this;
+    this.drafts = new Drafts(store, repo.transport.label);
     this.extensions = [
       // Not keymap.of: all keymaps share one handler, so a high-precedence
       // keymap would run the default Enter binding before Vim sees the key.
@@ -161,10 +185,12 @@ export class App {
     this.dom.preview.addEventListener('focusin', () => this.setPane('preview'));
     trapBackKey();
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && Date.now() - this.lastRefresh > REFRESH_ON_FOCUS_MS) {
-        void this.refresh();
-      }
+      if (document.visibilityState === 'hidden') return this.onLeave();
+      if (Date.now() - this.lastRefresh > REFRESH_ON_FOCUS_MS) void this.refresh();
     });
+    // Closing the tab or the browser: back up right away and try to commit.
+    window.addEventListener('pagehide', () => this.onLeave());
+    setInterval(() => void this.runAutoSave(), AUTOSAVE_INTERVAL_MS);
     window.addEventListener('online', () => void this.refresh());
     window.addEventListener('offline', () => this.setSync('offline'));
     setInterval(() => void this.refresh(), REFRESH_INTERVAL_MS);
@@ -173,8 +199,11 @@ export class App {
   }
 
   async start() {
+    const setting = this.store.get<boolean>(AUTOSAVE_KEY).catch(() => undefined);
     if (await this.repo.loadCache()) this.render();
     await this.refresh();
+    this.autoSave = (await setting) ?? true;
+    await this.restoreDrafts();
   }
 
   // ---------------------------------------------------------------- sync
@@ -234,11 +263,16 @@ export class App {
       }
       if (remote.text === null || toEditorText(remote.text) === buf.saved) continue;
       if (this.isModified(buf)) {
-        this.message(`W12: "${path}" はリモートでも変更されています（:w で上書き、:e! で読み直し）`, 'warn');
+        buf.conflict = true;
+        this.message(
+          `W12: "${path}" はリモートでも変更されています（:w で上書き、:e! で読み直し。それまで自動保存は止めます）`,
+          'warn',
+        );
         continue;
       }
       this.replaceText(buf, toEditorText(remote.text));
       buf.saved = toEditorText(remote.text);
+      this.backupNow(path);
       this.message(`"${path}" をリモートの内容で更新しました`);
     }
     this.render();
@@ -327,6 +361,8 @@ export class App {
     const order = [...this.buffers.keys()];
     const i = order.indexOf(path);
     this.buffers.delete(path);
+    this.draftPending.delete(path);
+    void this.drafts.delete(path);
     if (this.current === path) {
       this.current = null;
       const next = order[i + 1] ?? order[i - 1];
@@ -361,8 +397,8 @@ export class App {
 
   // --------------------------------------------------------------- write
 
-  /** :w — commit the current (or given) buffer. Resolves true on success. */
-  write(path = this.current): Promise<boolean> {
+  /** :w — commit the current (or given) buffer. Resolves true on success. `auto` is a quiet auto-save. */
+  write(path = this.current, auto = false): Promise<boolean> {
     if (!path) {
       this.message('E32: ファイル名がありません', 'error');
       return Promise.resolve(false);
@@ -371,9 +407,11 @@ export class App {
       const buf = this.buffers.get(path);
       if (!buf) return false;
       if (!navigator.onLine) {
-        this.message('オフラインのため保存できません（オフライン保存は M4 で対応予定）', 'error');
+        if (!auto) this.message('オフラインのため保存できません（編集内容はこのブラウザに退避してあります）', 'error');
         return false;
       }
+      // An auto-save queued before a conflict showed up must not overwrite the remote.
+      if (auto && (buf.conflict || !this.isModified(buf))) return false;
       const text = this.text(buf);
       const fileText = toFileText(text);
       this.setSync('saving');
@@ -383,16 +421,22 @@ export class App {
         const seconds = ((performance.now() - started) / 1000).toFixed(1);
         buf.saved = text;
         buf.isNew = false;
+        buf.conflict = false;
+        this.backupNow(path);
         this.setSync('idle');
         const lines = fileText === '' ? 0 : fileText.split('\n').length - 1;
         const size = new TextEncoder().encode(fileText).length;
         const tag = result === 'added' ? ' [New]' : result === 'unchanged' ? ' (変更なし)' : '';
-        this.message(`"${path}"${tag} ${lines}L, ${size}B written (${seconds}s)`);
+        if (auto) this.message(`"${path}"${tag} を自動保存しました (${new Date().toLocaleTimeString()})`);
+        else this.message(`"${path}"${tag} ${lines}L, ${size}B written (${seconds}s)`);
         this.render();
         return true;
       } catch (e) {
         this.setSync('error');
-        if (!this.handleAuthError(e)) this.message(`保存に失敗しました: ${(e as Error).message}`, 'error');
+        if (!this.handleAuthError(e)) {
+          const what = auto ? '自動保存' : '保存';
+          this.message(`${what}に失敗しました: ${(e as Error).message}`, 'error');
+        }
         return false;
       }
     };
@@ -405,6 +449,112 @@ export class App {
     for (const buf of [...this.buffers.values()]) {
       if (this.isModified(buf) || buf.isNew) await this.write(buf.path);
     }
+  }
+
+  // ----------------------------------------------------------- auto-save
+
+  /** Commit every modified buffer, except ones that conflict with the remote. */
+  private async runAutoSave() {
+    if (!this.autoSave || this.autoSaving || this.authLost || !navigator.onLine) return;
+    const due = [...this.buffers.values()].filter((b) => this.isModified(b) && !b.conflict);
+    if (!due.length) return;
+    this.autoSaving = true;
+    try {
+      for (const buf of due) await this.write(buf.path, true);
+    } finally {
+      this.autoSaving = false;
+    }
+  }
+
+  /** The page is being hidden or closed: back up now, then try to commit. */
+  private onLeave() {
+    this.flushDrafts();
+    void this.runAutoSave();
+  }
+
+  private setAutoSave(on: boolean) {
+    this.autoSave = on;
+    this.store.set(AUTOSAVE_KEY, on).catch((e) => console.warn('Failed to store the auto-save setting', e));
+    this.message(
+      on
+        ? `自動保存: オン（${AUTOSAVE_INTERVAL_MS / 1000} 秒ごとに GitHub へ保存）`
+        : '自動保存: オフ（未保存の変更はこのブラウザにだけ退避されます）',
+    );
+    if (on) void this.runAutoSave();
+  }
+
+  // -------------------------------------------------------------- drafts
+
+  private scheduleBackup(path: string) {
+    this.draftPending.add(path);
+    clearTimeout(this.draftTimer);
+    this.draftTimer = setTimeout(() => this.flushDrafts(), DRAFT_DEBOUNCE_MS);
+  }
+
+  private backupNow(path: string) {
+    this.draftPending.add(path);
+    this.flushDrafts();
+  }
+
+  /** Store each pending buffer's unsaved text, or drop its backup once it is saved. */
+  private flushDrafts() {
+    clearTimeout(this.draftTimer);
+    for (const path of this.draftPending) {
+      const buf = this.buffers.get(path);
+      if (buf && this.isModified(buf)) {
+        void this.drafts.set(path, { text: this.text(buf), base: buf.saved, isNew: buf.isNew, at: Date.now() });
+      } else {
+        void this.drafts.delete(path);
+      }
+    }
+    this.draftPending.clear();
+  }
+
+  /** Reopen edits that were never saved, e.g. because the browser was closed. */
+  private async restoreDrafts() {
+    const drafts = [...(await this.drafts.all())].sort((a, b) => a[1].at - b[1].at);
+    let restored = 0;
+    let conflicts = 0;
+    let latest: string | null = null;
+    for (const [path, d] of drafts as [string, Draft][]) {
+      const file = this.repo.get(path);
+      if (file && file.text === null) continue;
+      const remote = toEditorText(file?.text ?? '');
+      if (d.text === remote) {
+        void this.drafts.delete(path);
+        continue;
+      }
+      const conflict = file ? d.base !== remote : !d.isNew;
+      const buf = this.buffers.get(path);
+      if (buf) {
+        // Opened while starting up: keep what is being typed now.
+        if (this.isModified(buf)) continue;
+        this.replaceText(buf, d.text);
+        buf.conflict = conflict;
+      } else {
+        this.buffers.set(path, {
+          path,
+          state: createState(d.text, this.extensions),
+          saved: remote,
+          isNew: !file,
+          conflict,
+        });
+      }
+      restored++;
+      if (conflict) conflicts++;
+      latest = path;
+    }
+    if (!restored) return;
+    if (latest && (this.dashboardOpen || !this.current)) this.show(latest);
+    else this.render();
+    this.message(
+      `前回保存されなかった変更を ${restored} 件復元しました` +
+        (conflicts
+          ? `（うち ${conflicts} 件はリモートでも変更されているため自動保存しません。:w で上書き、:e! で破棄）`
+          : ''),
+      conflicts ? 'warn' : 'info',
+    );
+    if (!conflicts || restored > conflicts) void this.runAutoSave();
   }
 
   // -------------------------------------------------------------- delete
@@ -510,6 +660,8 @@ export class App {
       case 'qa': {
         const dirty = [...this.buffers.values()].filter((b) => this.isModified(b));
         if (dirty.length && !bang) return this.message(`E37: 未保存のバッファが ${dirty.length} 個あります（:qa! で破棄）`, 'error');
+        for (const path of this.buffers.keys()) void this.drafts.delete(path);
+        this.draftPending.clear();
         this.buffers.clear();
         this.current = null;
         return this.showDashboard();
@@ -533,10 +685,18 @@ export class App {
           const remote = toEditorText(this.repo.get(buf.path)?.text ?? '');
           this.replaceText(buf, remote);
           buf.saved = remote;
+          buf.conflict = false;
+          this.backupNow(buf.path);
           return this.render();
         }
       case 'new':
         return this.newMemo();
+      // auto-save.nvim's commands.
+      case 'ASToggle':
+        return this.setAutoSave(!this.autoSave);
+      case 'AutoSave':
+        if (arg === 'on' || arg === 'off') return this.setAutoSave(arg === 'on');
+        return this.message(`自動保存: ${this.autoSave ? 'オン' : 'オフ'}（:AutoSave on / off、:ASToggle で切り替え）`);
       case 'bn':
         return this.cycle(1);
       case 'bp':
@@ -649,6 +809,7 @@ export class App {
   }
 
   private onEditorUpdate(u: ViewUpdate) {
+    if (u.docChanged && this.current) this.scheduleBackup(this.current);
     if (u.docChanged || u.selectionSet) {
       if (u.docChanged) this.renderBufferline();
       this.renderStatusline();
@@ -1170,6 +1331,8 @@ export function configureVim() {
   define('wincmd', 'winc');
   define('close', 'clo');
   define('only', 'on');
+  define('ASToggle', 'ASToggle');
+  define('AutoSave', 'AutoSave');
 
   // LazyVim-style keymaps (leader = Space).
   Vim.setOption('langmap', imeLangmap());

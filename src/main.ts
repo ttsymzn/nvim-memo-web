@@ -41,7 +41,7 @@ function start(transport: Transport, store: KeyValueStore, onLogout: () => void,
   document.getElementById('login')!.hidden = true;
   document.getElementById('app')!.hidden = false;
   configureVim();
-  const app = new App(new MemoRepo(transport, store), onLogout, () => void onAuthError(mock));
+  const app = new App(new MemoRepo(transport, store), store, onLogout, () => void onAuthError(mock));
   void app.start();
   return app;
 }
